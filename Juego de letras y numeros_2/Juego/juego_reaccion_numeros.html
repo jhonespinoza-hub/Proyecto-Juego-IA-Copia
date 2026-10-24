@@ -449,6 +449,8 @@
 
     <script>
         const URL_MODELO = 'https://teachablemachine.withgoogle.com/models/KW-qv5rO4/';
+        const CARD_REMOVAL_STABLE_MS = 600;
+        const CARD_REMOVAL_REMINDER_MS = 5000;
 
         let score = 0;
         let currentRound = 0;
@@ -464,6 +466,13 @@
 
         let timerInterval = null;
         let timeRemaining = TIEMPO_LIMITE_SEGUNDOS;
+        let timerStartedAt = 0;
+        let timerRemainingAtStart = TIEMPO_LIMITE_SEGUNDOS;
+        let awaitingCardRemoval = false;
+        let cardRemovalStartedAt = 0;
+        let backgroundDetectedAt = 0;
+        let removalReminderShown = false;
+        let pendingAfterRemoval = null;
 
         // Variables de Registro de Partida
         let startTime = 0;
@@ -549,7 +558,7 @@
         async function loop() {
             if (webcam && isCameraReady) {
                 webcam.update();
-                if (!isProcessingMatch && roundsNumbers.length > 0) {
+                if ((!isProcessingMatch || awaitingCardRemoval) && roundsNumbers.length > 0) {
                     await predict();
                 }
             }
@@ -557,6 +566,15 @@
         }
 
         function startNewGame() {
+            clearInterval(timerInterval);
+            timerInterval = null;
+            timerStartedAt = 0;
+            awaitingCardRemoval = false;
+            cardRemovalStartedAt = 0;
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = null;
+            isProcessingMatch = false;
             winModal.style.display = 'none';
             score = 0;
             currentRound = 0;
@@ -575,6 +593,7 @@
 
         function loadRound(roundIndex) {
             clearInterval(timerInterval);
+            timerInterval = null;
             currentRound = roundIndex;
             roundText.textContent = `Ronda ${currentRound + 1} / ${TOTAL_ROUNDS}`;
 
@@ -590,24 +609,41 @@
 
             timeRemaining = TIEMPO_LIMITE_SEGUNDOS;
             timerTextEl.textContent = `⏱️ ${timeRemaining.toFixed(1)}s`;
+            isProcessingMatch = false;
+            startRoundTimer();
+        }
 
-            const startTimeTimer = Date.now();
+        function startRoundTimer() {
+            clearInterval(timerInterval);
+            timerRemainingAtStart = timeRemaining;
+            timerStartedAt = Date.now();
             timerInterval = setInterval(() => {
-                const elapsed = (Date.now() - startTimeTimer) / 1000;
-                timeRemaining = Math.max(0, TIEMPO_LIMITE_SEGUNDOS - elapsed);
+                const elapsed = (Date.now() - timerStartedAt) / 1000;
+                timeRemaining = Math.max(0, timerRemainingAtStart - elapsed);
                 timerTextEl.textContent = `⏱️ ${timeRemaining.toFixed(1)}s`;
 
                 if (timeRemaining <= 0) {
                     clearInterval(timerInterval);
+                    timerInterval = null;
+                    timerStartedAt = 0;
                     handleTimeOut();
                 }
             }, 50);
+        }
 
-            isProcessingMatch = false;
+        function pauseRoundTimer() {
+            if (!timerInterval) return;
+
+            const elapsed = (Date.now() - timerStartedAt) / 1000;
+            timeRemaining = Math.max(0, timerRemainingAtStart - elapsed);
+            clearInterval(timerInterval);
+            timerInterval = null;
+            timerStartedAt = 0;
+            timerTextEl.textContent = `⏱️ ${timeRemaining.toFixed(1)}s`;
         }
 
         async function predict() {
-            if (!model || !webcam || isProcessingMatch) return;
+            if (!model || !webcam || (isProcessingMatch && !awaitingCardRemoval)) return;
 
             const prediction = await model.predict(webcam.canvas);
             let highestProb = 0;
@@ -618,6 +654,11 @@
                     highestProb = result.probability;
                     rawBestClass = result.className;
                 }
+            }
+
+            if (awaitingCardRemoval) {
+                updateCardRemovalState(rawBestClass, highestProb);
+                return;
             }
 
             if (isIgnoredClass(rawBestClass)) return;
@@ -638,24 +679,23 @@
 
         function handleSuccessMatch(detectedNumber) {
             isProcessingMatch = true;
-            clearInterval(timerInterval);
+            pauseRoundTimer();
 
             score += 2;
             scoreText.textContent = `Puntos: ${score}`;
 
-            feedback.textContent = `⚡ ¡Increíble! Mostraste el ${detectedNumber} a tiempo (+2 pts).`;
-            feedback.style.color = "var(--success)";
-            feedback.style.background = "#dcfce7";
-
             speak(`¡Muy bien!`);
-
-            setTimeout(() => {
-                advanceRound();
-            }, 1800);
+            beginCardRemovalWait(
+                'advance',
+                `⚡ ¡Increíble! Mostraste el ${detectedNumber} a tiempo (+2 pts). Retira la tarjeta para continuar.`,
+                'var(--success)',
+                '#dcfce7'
+            );
         }
 
         function handleErrorMatch(detectedNumber) {
             isProcessingMatch = true;
+            pauseRoundTimer();
 
             arrayErrores.push({
                 operacion: `Mostrar ${currentTargetNumber}`,
@@ -663,15 +703,13 @@
                 mostrado: String(detectedNumber)
             });
 
-            feedback.textContent = `❌ Mostraste el ${detectedNumber}, ¡Ese no es! Corrige rápido.`;
-            feedback.style.color = "var(--error)";
-            feedback.style.background = "#fef2f2";
-
             speak(`Incorrecto, mostraste el ${detectedNumber}`);
-
-            setTimeout(() => {
-                isProcessingMatch = false;
-            }, 1500);
+            beginCardRemovalWait(
+                'retry',
+                `❌ Mostraste el ${detectedNumber}, ¡Ese no es! Retira la tarjeta para intentarlo de nuevo.`,
+                'var(--error)',
+                '#fef2f2'
+            );
         }
 
         function handleTimeOut() {
@@ -683,15 +721,69 @@
                 mostrado: "Tiempo Agotado"
             });
 
-            feedback.textContent = `⏰ ¡Tiempo agotado! No mostraste el número ${currentTargetNumber}.`;
-            feedback.style.color = "var(--error)";
-            feedback.style.background = "#fef2f2";
-
             speak(`Se acabó el tiempo.`);
+            beginCardRemovalWait(
+                'advance',
+                `⏰ ¡Tiempo agotado! El número era ${currentTargetNumber}. Retira la tarjeta para continuar.`,
+                'var(--error)',
+                '#fef2f2'
+            );
+        }
 
-            setTimeout(() => {
+        function updateCardRemovalState(label, probability) {
+            const now = Date.now();
+            const backgroundIsVisible = isIgnoredClass(label) && probability >= 0.8;
+
+            if (backgroundIsVisible) {
+                if (!backgroundDetectedAt) backgroundDetectedAt = now;
+                if (now - backgroundDetectedAt >= CARD_REMOVAL_STABLE_MS) {
+                    finishCardRemovalWait();
+                    return;
+                }
+            } else {
+                backgroundDetectedAt = 0;
+            }
+
+            if (!removalReminderShown && now - cardRemovalStartedAt >= CARD_REMOVAL_REMINDER_MS) {
+                removalReminderShown = true;
+                feedback.textContent = 'Aún veo una tarjeta. Retírala para continuar.';
+                feedback.style.color = 'var(--error)';
+                feedback.style.background = '#fef2f2';
+            }
+        }
+
+        function beginCardRemovalWait(nextAction, message, color, background) {
+            awaitingCardRemoval = true;
+            cardRemovalStartedAt = Date.now();
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = nextAction;
+            feedback.textContent = message;
+            feedback.style.color = color;
+            feedback.style.background = background;
+        }
+
+        function finishCardRemovalWait() {
+            awaitingCardRemoval = false;
+            backgroundDetectedAt = 0;
+            cardRemovalStartedAt = 0;
+            removalReminderShown = false;
+
+            const nextAction = pendingAfterRemoval;
+            pendingAfterRemoval = null;
+
+            if (nextAction === 'advance') {
                 advanceRound();
-            }, 2000);
+                return;
+            }
+
+            if (nextAction === 'retry') {
+                feedback.textContent = `Muestra rápidamente el número ${currentTargetNumber}`;
+                feedback.style.color = 'var(--primary)';
+                feedback.style.background = 'var(--bg)';
+                isProcessingMatch = false;
+                startRoundTimer();
+            }
         }
 
         function advanceRound() {

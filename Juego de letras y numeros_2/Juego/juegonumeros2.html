@@ -598,6 +598,8 @@
 
     <script>
         const URL_MODELO = 'https://teachablemachine.withgoogle.com/models/KW-qv5rO4/';
+        const CARD_REMOVAL_STABLE_MS = 600;
+        const CARD_REMOVAL_REMINDER_MS = 5000;
 
         const savedConfig = localStorage.getItem('juegoNumerosConfig');
         let config = {
@@ -631,6 +633,12 @@
         let currentCheckpoint = 0;
         let model, webcam;
         let isProcessingMatch = false;
+        let awaitingCardRemoval = false;
+        let cardRemovalStartedAt = 0;
+        let backgroundDetectedAt = 0;
+        let removalReminderShown = false;
+        let pendingAfterRemoval = null;
+        let transitionTimeout = null;
 
         const scoreValueElement = document.getElementById('scoreValue');
         const currentNumberElement = document.getElementById('currentNumber');
@@ -697,51 +705,47 @@
 
         function handleCorrectMatch() {
             isProcessingMatch = true;
-            scanActive = false;
+            awaitingCardRemoval = true;
+            cardRemovalStartedAt = Date.now();
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = 'next-number';
 
             const number = checkpoints[currentCheckpoint].number;
 
-            showFeedback(`✅ ¡Correcto! Número ${number} (+10 pts)`, 'feedback-correct');
+            showFeedback(`✅ ¡Correcto! Número ${number} (+10 pts). Retira la tarjeta para continuar.`, 'feedback-correct');
             updateScore(10);
             speak(`Correcto, número ${number}`);
             updateCurrentNumber(number);
 
-            interactiveContainer.style.display = 'none';
-            instructionBox.style.display = 'none';
-            videoColumn.style.display = 'block';
-
-            scanStatusElement.textContent = '🎯 ¡Muy bien! Preparando el siguiente...';
-            currentCheckpoint++;
-            updateProgress();
-
-            setTimeout(() => {
-                isProcessingMatch = false;
-                if (currentCheckpoint < totalNumbers) {
-                    if (player) player.playVideo();
-                } else {
-                    speak('¡Felicidades! Has completado todos los números');
-                    showCompletionModal();
-                }
-            }, 1500);
+            scanStatusElement.textContent = '🧠 Retira la tarjeta para continuar...';
         }
 
         function handleIncorrectMatch(detectedNumber) {
-            isProcessingMatch = true; 
+            isProcessingMatch = true;
+            awaitingCardRemoval = true;
+            cardRemovalStartedAt = Date.now();
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = 'retry';
             const expectedNumber = checkpoints[currentCheckpoint].number;
 
-            showFeedback(`❌ No coincide. Esperaba: ${expectedNumber}`, 'feedback-incorrect');
+            showFeedback(`❌ No coincide. Esperaba: ${expectedNumber}. Retira la tarjeta para intentar de nuevo.`, 'feedback-incorrect');
             updateScore(-5);
             speak(`Incorrecto. Muestra el número ${expectedNumber}`);
-
-            setTimeout(() => {
-                hideFeedback();
-                isProcessingMatch = false;
-            }, 5000);
+            scanStatusElement.textContent = '🧠 Retira la tarjeta para volver a intentar...';
         }
 
         function resetGame() {
+            clearTimeout(transitionTimeout);
+            transitionTimeout = null;
             scanActive = false;
             isProcessingMatch = false;
+            awaitingCardRemoval = false;
+            cardRemovalStartedAt = 0;
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = null;
             score = 0;
             currentCheckpoint = 0;
             lastCheckpointNotified = -1;
@@ -788,7 +792,7 @@
         async function loop() {
             if (webcam && isCameraReady) {
                 webcam.update();
-                if (scanActive && !isProcessingMatch) {
+                if (scanActive && (!isProcessingMatch || awaitingCardRemoval)) {
                     await predict();
                 }
             }
@@ -796,7 +800,7 @@
         }
 
         async function predict() {
-            if (!model || !webcam) return;
+            if (!model || !webcam || (isProcessingMatch && !awaitingCardRemoval)) return;
 
             const prediction = await model.predict(webcam.canvas);
             const expectedNumber = checkpoints[currentCheckpoint]?.number;
@@ -811,15 +815,86 @@
                 }
             }
 
+            if (awaitingCardRemoval) {
+                updateCardRemovalState(bestClass, highestProbability);
+                return;
+            }
+
             const detectedLabel = normalizePredictionLabel(bestClass);
             scanStatusElement.textContent = `🧠 Detectado: ${detectedLabel || bestClass} (${Math.round(highestProbability * 100)}%)`;
 
             if (detectedLabel === expectedNumber && highestProbability > 0.70) {
                 handleCorrectMatch();
             } 
-            else if (highestProbability > 0.75 && detectedLabel && detectedLabel !== expectedNumber && !isProcessingMatch) {
+            else if (highestProbability > 0.75 && detectedLabel && detectedLabel !== expectedNumber) {
                 handleIncorrectMatch(detectedLabel || bestClass);
             }
+        }
+
+        function updateCardRemovalState(label, probability) {
+            const now = Date.now();
+            const backgroundIsVisible = isIgnoredClass(label) && probability >= 0.8;
+
+            if (backgroundIsVisible) {
+                if (!backgroundDetectedAt) backgroundDetectedAt = now;
+                if (now - backgroundDetectedAt >= CARD_REMOVAL_STABLE_MS) {
+                    finishCardRemovalWait();
+                    return;
+                }
+            } else {
+                backgroundDetectedAt = 0;
+            }
+
+            if (!removalReminderShown && now - cardRemovalStartedAt >= CARD_REMOVAL_REMINDER_MS) {
+                removalReminderShown = true;
+                showFeedback('Aún veo una tarjeta. Retírala para continuar.', 'feedback-incorrect');
+                scanStatusElement.textContent = '🧠 Aún veo una tarjeta. Retírala para continuar...';
+            }
+        }
+
+        function finishCardRemovalWait() {
+            awaitingCardRemoval = false;
+            backgroundDetectedAt = 0;
+            cardRemovalStartedAt = 0;
+            removalReminderShown = false;
+
+            const nextAction = pendingAfterRemoval;
+            pendingAfterRemoval = null;
+
+            if (nextAction === 'next-number') {
+                scanActive = false;
+                interactiveContainer.style.display = 'none';
+                instructionBox.style.display = 'none';
+                videoColumn.style.display = 'block';
+                scanStatusElement.textContent = '🎯 ¡Muy bien! Preparando el siguiente...';
+                currentCheckpoint++;
+                updateProgress();
+
+                transitionTimeout = setTimeout(() => {
+                    transitionTimeout = null;
+                    isProcessingMatch = false;
+                    if (currentCheckpoint < totalNumbers) {
+                        if (player) player.playVideo();
+                    } else {
+                        speak('¡Felicidades! Has completado todos los números');
+                        showCompletionModal();
+                    }
+                }, 1500);
+                return;
+            }
+
+            if (nextAction === 'retry') {
+                hideFeedback();
+                scanStatusElement.textContent = '🧠 Analizando imagen de la cámara...';
+                isProcessingMatch = false;
+            }
+        }
+
+        function isIgnoredClass(label) {
+            const value = String(label || '').trim().toUpperCase();
+            return value.includes('NADA') || value.includes('FONDO') ||
+                   value.includes('BACKGROUND') || value.includes('NONE') ||
+                   value.includes('NINGUNA') || value === '';
         }
 
         function normalizePredictionLabel(label) {

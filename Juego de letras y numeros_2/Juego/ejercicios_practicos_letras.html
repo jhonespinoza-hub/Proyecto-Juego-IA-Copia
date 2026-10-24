@@ -563,6 +563,8 @@
     <script>
         const URL_MODELO_LOCAL = './modelo_tfjs/model.json';
         const CLASS_LABELS = [...'ABCDEFGHIJKLMN', 'NADA', ...'OPQRSTUVWXYZ', 'Ñ'];
+        const CARD_REMOVAL_STABLE_MS = 600;
+        const CARD_REMOVAL_REMINDER_MS = 5000;
 
         const BANCO_PALABRAS = [
             { word: "AVION", img: "img/avion.png" },
@@ -598,6 +600,12 @@
         let model, webcam, maxPredictions;
         let isCameraReady = false;
         let isProcessingMatch = false;
+        let awaitingCardRemoval = false;
+        let cardRemovalStartedAt = 0;
+        let backgroundDetectedAt = 0;
+        let removalReminderShown = false;
+        let pendingAfterRemoval = null;
+        let roundTransitionTimeout = null;
 
         // Variables de Registro de Partida y Errores
         let startTime = 0;
@@ -740,7 +748,7 @@
 
         async function loop() {
             if (webcam && isCameraReady) {
-                if (!isProcessingMatch && selectedWords.length > 0) {
+                if ((!isProcessingMatch || awaitingCardRemoval) && selectedWords.length > 0) {
                     await predict();
                 }
             }
@@ -748,6 +756,14 @@
         }
 
         function startNewGame() {
+            clearTimeout(roundTransitionTimeout);
+            roundTransitionTimeout = null;
+            awaitingCardRemoval = false;
+            cardRemovalStartedAt = 0;
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = null;
+            isProcessingMatch = false;
             winModal.style.display = 'none';
             currentRound = 0;
             score = 0;
@@ -818,8 +834,8 @@
         }
 
         async function predict() {
-            if (!model || !webcam || isProcessingMatch) return;
-            if (Date.now() - lastDetectionTime < 3500) return;
+            if (!model || !webcam || (isProcessingMatch && !awaitingCardRemoval)) return;
+            if (!awaitingCardRemoval && Date.now() - lastDetectionTime < 3500) return;
 
             const prediction = tf.tidy(() => {
                 const pixels = tf.browser.fromPixels(webcam.video);
@@ -834,9 +850,6 @@
             } finally {
                 prediction.dispose();
             }
-            const currentWord = selectedWords[currentRound].word;
-            const targetChar = currentWord[activeIndicesToFill[currentTargetIndex]];
-
             let highestProb = 0;
             let rawBestClass = "";
 
@@ -847,8 +860,15 @@
                 }
             }
 
+            if (awaitingCardRemoval) {
+                updateCardRemovalState(rawBestClass, highestProb);
+                return;
+            }
+
             if (isIgnoredClass(rawBestClass)) return;
 
+            const currentWord = selectedWords[currentRound].word;
+            const targetChar = currentWord[activeIndicesToFill[currentTargetIndex]];
             const detectedLetter = normalizePredictionLabel(rawBestClass);
             if (detectedLetter === "") return;
 
@@ -865,11 +885,84 @@
             }
         }
 
+        function updateCardRemovalState(label, probability) {
+            const now = Date.now();
+            const backgroundIsVisible = isIgnoredClass(label) && probability >= 0.8;
+
+            if (backgroundIsVisible) {
+                if (!backgroundDetectedAt) backgroundDetectedAt = now;
+                if (now - backgroundDetectedAt >= CARD_REMOVAL_STABLE_MS) {
+                    finishCardRemovalWait();
+                    return;
+                }
+            } else {
+                backgroundDetectedAt = 0;
+            }
+
+            if (!removalReminderShown && now - cardRemovalStartedAt >= CARD_REMOVAL_REMINDER_MS) {
+                removalReminderShown = true;
+                showFeedback('Aún veo una tarjeta. Retírala para continuar.', 'feedback-warning');
+            }
+        }
+
+        function beginCardRemovalWait(nextAction, message, className) {
+            awaitingCardRemoval = true;
+            cardRemovalStartedAt = Date.now();
+            backgroundDetectedAt = 0;
+            removalReminderShown = false;
+            pendingAfterRemoval = nextAction;
+            showFeedback(message, className);
+        }
+
+        function finishCardRemovalWait() {
+            awaitingCardRemoval = false;
+            backgroundDetectedAt = 0;
+            cardRemovalStartedAt = 0;
+            removalReminderShown = false;
+            lastDetectionTime = 0;
+
+            const nextAction = pendingAfterRemoval;
+            pendingAfterRemoval = null;
+
+            if (nextAction === 'next-letter') {
+                const currentWord = selectedWords[currentRound].word;
+                const nextLetter = currentWord[activeIndicesToFill[currentTargetIndex]];
+                expectedLetterText.textContent = nextLetter;
+                updateCurrentLetter(nextLetter);
+                showFeedback(`Busca la tarjeta con la letra "${nextLetter}" y muéstrala`);
+                speak(`Ahora busca la letra ${nextLetter}`);
+                isProcessingMatch = false;
+                return;
+            }
+
+            if (nextAction === 'next-round') {
+                const completedWord = selectedWords[currentRound].word;
+                showFeedback(`¡Excelente! Completaste la palabra ${completedWord} (+2 pts).`, 'feedback-correct');
+                speak(`¡Fantástico! Completaste la palabra ${completedWord}`);
+                roundTransitionTimeout = setTimeout(() => {
+                    roundTransitionTimeout = null;
+                    if (currentRound + 1 < 5) {
+                        loadRound(currentRound + 1);
+                    } else {
+                        progressFillElement.style.width = '100%';
+                        showWinModal();
+                    }
+                    isProcessingMatch = false;
+                }, 1500);
+                return;
+            }
+
+            if (nextAction === 'retry') {
+                const currentWord = selectedWords[currentRound].word;
+                const expectedLetter = currentWord[activeIndicesToFill[currentTargetIndex]];
+                showFeedback(`Busca la tarjeta con la letra "${expectedLetter}" y muéstrala`);
+                isProcessingMatch = false;
+            }
+        }
+
         function handleSuccessLetter(letter) {
             isProcessingMatch = true;
             const currentWord = selectedWords[currentRound].word;
-
-            showFeedback(`🎉 ¡Excelente! Encontraste la letra ${letter}.`, 'feedback-correct');
             speak(`¡Muy bien! Esa es la letra ${letter}`);
 
             currentTargetIndex++;
@@ -878,31 +971,17 @@
             if (currentTargetIndex >= activeIndicesToFill.length) {
                 // 5 palabras * 2.0 pts = 10 pts
                 updateScore(2.0);
-
-                setTimeout(() => {
-                    showFeedback(`🎉 ¡Excelente! Completaste la palabra ${currentWord} (+2 pts).`, 'feedback-correct');
-                    speak(`¡Fantástico! Completaste la palabra ${currentWord}`);
-                }, 1000);
-
-                setTimeout(() => {
-                    isProcessingMatch = false;
-                    if (currentRound + 1 < 5) {
-                        loadRound(currentRound + 1);
-                    } else {
-                        progressFillElement.style.width = '100%';
-                        showWinModal();
-                    }
-                }, 3500);
+                beginCardRemovalWait(
+                    'next-round',
+                    `🎉 ¡Excelente! Completaste la palabra ${currentWord} (+2 pts). Retira la tarjeta para continuar.`,
+                    'feedback-correct'
+                );
             } else {
-                setTimeout(() => {
-                    isProcessingMatch = false;
-                    const nextLetter = currentWord[activeIndicesToFill[currentTargetIndex]];
-                    expectedLetterText.textContent = nextLetter;
-                    updateCurrentLetter(nextLetter);
-
-                    showFeedback(`Busca la tarjeta con la letra "${nextLetter}" y muéstrala`);
-                    speak(`Ahora busca la letra ${nextLetter}`);
-                }, 3500);
+                beginCardRemovalWait(
+                    'next-letter',
+                    `🎉 ¡Excelente! Encontraste la letra ${letter}. Retira la tarjeta para continuar.`,
+                    'feedback-correct'
+                );
             }
         }
 
@@ -921,13 +1000,12 @@
             // Penalización de 1.5 puntos por error
             updateScore(-1.5);
 
-            showFeedback(`❌ Mostraste la letra ${letter}, es incorrecta (-1.5 pts). ¡Retira la tarjeta!`, 'feedback-warning');
             speak(`Incorrecto. Mostraste la letra ${letter}. Retira la tarjeta e intenta de nuevo.`);
-
-            setTimeout(() => {
-                showFeedback(`Busca la tarjeta con la letra "${expectedLetter}" y muéstrala`);
-                isProcessingMatch = false;
-            }, 5000);
+            beginCardRemovalWait(
+                'retry',
+                `❌ Mostraste la letra ${letter}, es incorrecta (-1.5 pts). ¡Retira la tarjeta!`,
+                'feedback-warning'
+            );
         }
 
         async function guardarPartida() {
