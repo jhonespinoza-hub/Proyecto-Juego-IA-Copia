@@ -825,12 +825,12 @@
             if (detectedNumber === "") return;
 
             if (parseInt(detectedNumber, 10) === currentExpectedResult) {
-                if (highestProb >= 0.95) {
+                if (highestProb >= 0.98) {
                     lastDetectionTime = Date.now();
                     handleSuccessMatch(detectedNumber);
                 }
             } else {
-                if (highestProb >= 0.75) {
+                if (highestProb >= 0.98) {
                     lastDetectionTime = Date.now();
                     handleErrorMatch(detectedNumber);
                 }
@@ -839,7 +839,7 @@
 
         function updateCardRemovalState(label, probability) {
             const now = Date.now();
-            const backgroundIsVisible = isIgnoredClass(label) && probability >= 0.8;
+            const backgroundIsVisible = isIgnoredClass(label) && probability >= 0.98;
 
             if (backgroundIsVisible) {
                 if (!backgroundDetectedAt) backgroundDetectedAt = now;
