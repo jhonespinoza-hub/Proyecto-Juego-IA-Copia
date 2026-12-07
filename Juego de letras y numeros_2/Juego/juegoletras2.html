@@ -275,6 +275,37 @@
         .scanning-corner.bl { bottom: 15px; left: 15px; border-bottom-width: 4px; border-left-width: 4px; }
         .scanning-corner.br { bottom: 15px; right: 15px; border-bottom-width: 4px; border-right-width: 4px; }
 
+        .letter-guide {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 68%;
+            aspect-ratio: 1;
+            border: 3px dashed #86efac;
+            border-radius: 12px;
+            box-shadow: 0 0 0 999px rgba(15, 23, 42, 0.2);
+            transform: translate(-50%, -50%);
+            pointer-events: none;
+        }
+
+        .letter-guide-label,
+        .hand-status {
+            position: absolute;
+            right: 12px;
+            left: 12px;
+            z-index: 2;
+            margin: 0;
+            color: #fff;
+            font-size: 0.9rem;
+            font-weight: 700;
+            text-align: center;
+            text-shadow: 0 1px 4px #000;
+            pointer-events: none;
+        }
+
+        .letter-guide-label { top: 12px; }
+        .hand-status { bottom: 12px; }
+
         @keyframes scanning {
             0%, 100% { border-color: rgba(255, 255, 255, 0.3); box-shadow: 0 0 20px rgba(79, 70, 229, 0); }
             50% { border-color: var(--primary); box-shadow: 0 0 30px rgba(79, 70, 229, 0.3); }
@@ -514,6 +545,9 @@
                             <div class="scanning-corner bl"></div>
                             <div class="scanning-corner br"></div>
                         </div>
+                        <div class="letter-guide" aria-hidden="true"></div>
+                        <p class="letter-guide-label" aria-hidden="true">Centra la seña</p>
+                        <p id="handStatus" class="hand-status" role="status" aria-live="polite">Cargando detector de manos...</p>
                     </div>
                 </div>
             </div>
@@ -566,11 +600,13 @@
 
     <!-- Scripts de Inteligencia Artificial y YouTube -->
     <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
     <script src="https://www.youtube.com/iframe_api"></script>
 
     <script>
         const URL_MODELO_LOCAL = './modelo_tfjs/model.json';
         const CLASS_LABELS = [...'ABCDEFGHIJKLMN', 'NADA', ...'OPQRSTUVWXYZ', 'Ñ'];
+        const HAND_CLEAR_DELAY_MS = 1000;
 
         const savedConfig = localStorage.getItem('juegoLetrasConfig');
         let config = {
@@ -594,9 +630,13 @@
         const totalLetters = checkpoints.length;
 
         let scanActive = false;
+        let handDetectionActive = false;
         let player, isCameraReady = false;
         let lastCheckpointNotified = -1, score = 0, currentCheckpoint = 0;
-        let model, webcam, maxPredictions;
+        let model, webcam, maxPredictions, handDetector;
+        let latestHandDetected = null, lastHandDetectedAt = 0;
+        let lastHandCheckAt = 0;
+        let isHandDetectionInProgress = false;
         let isProcessingMatch = false;
 
         // Elementos DOM
@@ -613,6 +653,7 @@
         const interactiveContainer = document.getElementById('interactiveContainer');
         const instructionBox = document.getElementById('instructionBox');
         const completionModal = document.getElementById('completionModal');
+        const handStatusElement = document.getElementById('handStatus');
 
         // Botones de acción
         document.getElementById('btnGoToExercises').addEventListener('click', () => window.location.href = 'ejercicios_practicos_letras.html');
@@ -655,7 +696,11 @@
                         scanStatusElement.textContent = "👀 Esperando a que muestres la seña...";
                         speak(`Muestra la letra ${checkpoint.letter}`);
                         lastCheckpointNotified = currentCheckpoint;
-                        scanActive = true;
+                        lastHandDetectedAt = 0;
+                        lastHandCheckAt = 0;
+                        scanActive = false;
+                        handDetectionActive = true;
+                        handStatusElement.textContent = '✋ Detectando una mano antes de reconocer la seña...';
                     }
                 }
                 requestAnimationFrame(checkTime);
@@ -665,6 +710,8 @@
         function handleCorrectMatch() {
             isProcessingMatch = true;
             scanActive = false;
+            handDetectionActive = false;
+            handStatusElement.textContent = 'Detector de manos en pausa hasta la siguiente letra.';
 
             const letter = checkpoints[currentCheckpoint].letter;
 
@@ -694,7 +741,10 @@
 
         function resetGame() {
             scanActive = false;
+            handDetectionActive = false;
             isProcessingMatch = false;
+            lastHandDetectedAt = 0;
+            lastHandCheckAt = 0;
             score = 0;
             currentCheckpoint = 0;
             lastCheckpointNotified = -1;
@@ -739,6 +789,10 @@
                     throw new Error(`El modelo devuelve ${outputClasses} clases; se esperaban ${maxPredictions}.`);
                 }
 
+                if (!window.Hands) {
+                    throw new Error('No se pudo cargar MediaPipe Hands. Revisa la conexión a internet.');
+                }
+
                 if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
                     throw new Error('La cámara requiere HTTPS o localhost.');
                 }
@@ -756,23 +810,94 @@
 
                 webcamContainerElement.innerHTML = '';
                 webcamContainerElement.appendChild(video);
+
+                handDetector = new Hands({
+                    locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+                });
+                handDetector.setOptions({
+                    maxNumHands: 2,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.05,
+                    minTrackingConfidence: 0.05
+                });
+                handDetector.onResults(results => {
+                    latestHandDetected = Boolean(results.multiHandLandmarks && results.multiHandLandmarks.length);
+                });
+
                 isCameraReady = true;
                 scanStatusElement.textContent = "📸 Cámara lista - Reproduce el vídeo para empezar";
+                handStatusElement.textContent = 'Esperando el inicio de la siguiente seña.';
 
                 requestAnimationFrame(loop);
             } catch (err) {
                 if (stream) stream.getTracks().forEach(track => track.stop());
+                if (handDetector) {
+                    await handDetector.close();
+                    handDetector = null;
+                }
                 console.error(err);
                 scanStatusElement.textContent = "⚠️ Error al iniciar cámara o modelo";
+                handStatusElement.textContent = 'No se pudo iniciar la cámara o el detector de manos.';
                 showFeedback("⚠️ Error al iniciar cámara o modelo.", "feedback-warning");
             }
         }
 
         async function loop() {
             if (webcam && isCameraReady) {
+                if (handDetectionActive && !isProcessingMatch) {
+                    if (Date.now() - lastHandCheckAt >= 500) {
+                        lastHandCheckAt = Date.now();
+                        try {
+                            const handDetected = await handDetectedRecently();
+                            if (handDetected) {
+                                scanActive = true;
+                                handStatusElement.textContent = '✅ Mano detectada; reconocimiento de la seña activo.';
+                            } else if (!scanActive) {
+                                handStatusElement.textContent = '✋ Muestra tu mano para iniciar el reconocimiento.';
+                            } else {
+                                handStatusElement.textContent = 'Reconocimiento activo; presenta la seña de la letra.';
+                            }
+                        } catch (error) {
+                            console.error(error);
+                            scanActive = false;
+                            handStatusElement.textContent = 'No se pudo comprobar la mano; reconocimiento pausado.';
+                        }
+                    }
+                }
                 if (scanActive && !isProcessingMatch) await predict();
             }
             requestAnimationFrame(loop);
+        }
+
+        async function handDetectedRecently() {
+            if (!handDetector || !webcam) {
+                throw new Error('El detector de manos no está disponible.');
+            }
+
+            for (let sample = 0; sample < 3; sample++) {
+                while (isHandDetectionInProgress) {
+                    await new Promise(resolve => requestAnimationFrame(resolve));
+                }
+                isHandDetectionInProgress = true;
+                try {
+                    latestHandDetected = null;
+                    await handDetector.send({ image: webcam.video });
+                    if (latestHandDetected === null) {
+                        throw new Error('El detector de manos no devolvió resultados.');
+                    }
+
+                    if (latestHandDetected) {
+                        lastHandDetectedAt = Date.now();
+                        return true;
+                    }
+                } finally {
+                    isHandDetectionInProgress = false;
+                }
+
+                if (sample < 2) await new Promise(resolve => requestAnimationFrame(resolve));
+            }
+
+            return Date.now() - lastHandDetectedAt < HAND_CLEAR_DELAY_MS;
         }
 
         async function predict() {
